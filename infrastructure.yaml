@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  AgentRuntimeArn:
+    Type: String
+    Description: AgentCore Runtime ARN
+  Email:
+    Type: String
+    Description: Email For Notification
+
+Resources:
+#-----------------------------------------------------------------------------
+# Lambda
+#-----------------------------------------------------------------------------
+  # Lambda実行ロール
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${S3Bucket}/*'
+        - PolicyName: DynamoDBPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt ArticleTable.Arn
+        - PolicyName: AgentCorePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                Resource: '*'
+        - PolicyName: CloudFrontPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                Resource: '*'
+        - PolicyName: SNSPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+
+  # Lambda関数
+  WeeklySummaryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: weekly-aws-summery-agent
+      Runtime: python3.11
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {'statusCode': 200}
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref S3Bucket
+          TABLE_NAME: !Ref ArticleTable
+          AGENTCORE_ARN: !Ref AgentRuntimeArn
+          CLOUDFRONT_DISTRIBUTION_ID: !Ref CloudFrontDistribution
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+      Timeout: 900
+      MemorySize: 1024
+
+  # EventBridge スケジュール（月曜・火曜12時）
+  WeeklySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: 'cron(0 12 ? * MON,TUE *)'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt WeeklySummaryFunction.Arn
+          Id: WeeklyTarget
+
+  # Lambda権限
+  LambdaPermissionWeekly:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WeeklySummaryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WeeklySchedule.Arn
+
+#-----------------------------------------------------------------------------
+# S3 bucket
+#-----------------------------------------------------------------------------
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub
+        - "weekly-aws-summery-agent-${RandomSuffix}"
+        - RandomSuffix: !Select [2, !Split ["/", !Ref AWS::StackId]]
+
+  S3BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref S3Bucket
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Action:
+              - s3:GetObject
+            Effect: Allow
+            Resource:
+              - !Sub arn:aws:s3:::${S3Bucket}/*
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+
+#-----------------------------------------------------------------------------
+# OAC
+#-----------------------------------------------------------------------------
+  OAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: weekly-aws-summery-agent-oac
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+#-----------------------------------------------------------------------------
+# CloudFront 
+#-----------------------------------------------------------------------------
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: weekly-aws-summery-agent-distribution
+        Origins:
+          - DomainName: !GetAtt S3Bucket.DomainName
+            Id: S3Origin
+            OriginAccessControlId: !GetAtt OAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ViewerProtocolPolicy: redirect-to-https
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200 
+        HttpVersion: http2and3 
+
+#-----------------------------------------------------------------------------
+# DynamoDB（既読記事管理）
+#-----------------------------------------------------------------------------
+  ArticleTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: weekly-aws-articles-db
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: article_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: article_id
+          KeyType: HASH
+
+#-----------------------------------------------------------------------------
+# SNS（通知用）
+#-----------------------------------------------------------------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: weekly-aws-summary-notifications
+      DisplayName: 週刊AWS要約処理通知
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Sub ${Email}
